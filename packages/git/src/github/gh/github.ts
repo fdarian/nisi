@@ -37,6 +37,7 @@ import { createPullRequestStack, fetchPullRequestStack } from "./stack.ts";
 import { fetchPullRequestStackSuggestion } from "./stack-suggestion.ts";
 import {
 	checksInterval,
+	type Kick,
 	kick,
 	makeWatch,
 	mergeStatusInterval,
@@ -51,7 +52,7 @@ export const GhGitHub = {
 		Effect.gen(function* () {
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			const attention = yield* PullRequestAttention;
-			const kicks = yield* PubSub.unbounded<string>();
+			const kicks = yield* PubSub.unbounded<Kick>();
 			const provide = <A, E>(
 				effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
 			) =>

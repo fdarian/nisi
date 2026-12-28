@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import {
+	Config,
 	Duration,
 	Effect,
 	type PubSub,
@@ -14,7 +15,7 @@ import type {
 	PullRequestAttention,
 	PullRequestIdentity,
 } from "./attention.ts";
-import { kick } from "./watch.ts";
+import { type Kick, kickFromEvent } from "./watch.ts";
 
 const EVENT_TYPES = [
 	"com.github.pull_request.review.submitted.v1",
@@ -30,35 +31,56 @@ const SETTLE_DELAY = Duration.seconds(5);
 const RETRY_BASE = Duration.seconds(30);
 const RETRY_MAX = Duration.hours(1);
 
-// `--timeout` bounds how long a listener orphaned by a crashed sidecar survives.
-export const listenToPullRequest = (pr: PullRequestIdentity) =>
-	ghStream(homedir(), [
-		"event",
-		"listen",
-		"--resource",
-		`https://github.com/${pr.owner}/${pr.repo}/pull/${pr.number}`,
-		"--event",
-		EVENT_TYPES.join(","),
-		"--follow",
-		"--timeout",
-		"6h",
-	]);
+/** GitHub settles mergeability a moment after the event, without sending another. */
+const ACTIVE_PERIOD = Duration.seconds(30);
 
-const isAttached = (line: string) => line.startsWith("Listening for events");
-const isEvent = (line: string) => line.startsWith("{");
+export const listenToPullRequest = (pr: PullRequestIdentity) =>
+	Stream.unwrap(
+		Effect.gen(function* () {
+			// Reads name only owner/repo, so gh resolves them against GH_HOST. Events
+			// exist on github.com alone, where that name is someone else's repository.
+			const host = yield* Config.String("GH_HOST").pipe(
+				Config.withDefault("github.com"),
+				Effect.orDie,
+			);
+			if (host !== "github.com") return Stream.never;
+			return ghStream(homedir(), [
+				"event",
+				"listen",
+				"--resource",
+				`https://github.com/${pr.owner}/${pr.repo}/pull/${pr.number}`,
+				"--event",
+				EVENT_TYPES.join(","),
+				"--follow",
+				// Bounds how long a listener orphaned by a killed sidecar survives.
+				"--timeout",
+				"30m",
+			]);
+		}),
+	);
+
+type Signal = "attached" | "event" | "detached";
+
+/** Reads gh's output: events are JSON on stdout, connection status is prose on stderr. */
+const toSignal = (line: string): Signal | undefined => {
+	if (line.startsWith("{")) return "event";
+	if (line.startsWith("Listening for events")) return "attached";
+	if (/reconnecting|retrying/i.test(line)) return "detached";
+	return undefined;
+};
 
 const retryDelay = (failures: number) =>
 	Duration.min(Duration.times(RETRY_BASE, 2 ** failures), RETRY_MAX);
 
 /**
  * Wraps `attention` so that consuming a PR's changes also listens to its GitHub
- * events while it is watched, kicking its watches on every event. `eventsLive`
+ * events while it is watched, kicking its watches on every event. `eventsQuiet`
  * is only ever a reason to poll less: `gh event` is a preview that may be
  * missing, disabled for the account, or drop events, so polling never stops.
  */
 export const withPullRequestEvents = (
 	attention: PullRequestAttention["Service"],
-	kicks: PubSub.PubSub<string>,
+	kicks: PubSub.PubSub<Kick>,
 	listen: (
 		pr: PullRequestIdentity,
 	) => Stream.Stream<StreamedOutput, GitCommandError>,
@@ -66,54 +88,77 @@ export const withPullRequestEvents = (
 	/** Runs one listener to its end; succeeds with whether it ever attached. */
 	const listenOnce = (
 		pr: PullRequestIdentity,
-		live: SubscriptionRef.SubscriptionRef<boolean>,
+		quiet: SubscriptionRef.SubscriptionRef<boolean>,
 	) =>
 		Effect.gen(function* () {
 			const attached = yield* Ref.make(false);
 			const lastLine = yield* Ref.make("");
-			yield* listen(pr).pipe(
-				Stream.filterEffect((output) =>
-					Effect.gen(function* () {
-						if (output.type === "exit") {
-							yield* Effect.logInfo("GitHub event listener exited", {
-								pr,
-								exitCode: output.exitCode,
-								lastLine: yield* Ref.get(lastLine),
-							});
-							return false;
-						}
-						yield* Ref.set(lastLine, output.text);
-						// Events before an attach are never replayed, so attaching calls for a read too.
-						if (isAttached(output.text)) {
-							yield* Ref.set(attached, true);
-							yield* SubscriptionRef.set(live, true);
-							return true;
-						}
-						return isEvent(output.text);
+			const signals = listen(pr).pipe(
+				Stream.tap((output) =>
+					output.type === "line"
+						? Ref.set(lastLine, output.text)
+						: Ref.get(lastLine).pipe(
+								Effect.flatMap((line) =>
+									Effect.logInfo("GitHub event listener exited", {
+										owner: pr.owner,
+										repo: pr.repo,
+										number: pr.number,
+										exitCode: output.exitCode,
+										lastLine: line,
+									}),
+								),
+							),
+				),
+				Stream.map((output) =>
+					output.type === "line" ? toSignal(output.text) : "detached",
+				),
+				Stream.filter((signal) => signal !== undefined),
+				Stream.tap((signal) =>
+					signal === "attached" ? Ref.set(attached, true) : Effect.void,
+				),
+			);
+			yield* signals.pipe(
+				// One push or CI run arrives as a burst of events.
+				Stream.groupedWithin(1000, "1 second"),
+				Stream.filter((burst) => burst.length > 0),
+				Stream.switchMap((burst) =>
+					Stream.fromEffectDrain(
+						Effect.gen(function* () {
+							yield* SubscriptionRef.set(quiet, false);
+							// Events missed before an attach are never replayed, so attaching calls for a read too.
+							if (burst.some((signal) => signal !== "detached"))
+								yield* kickFromEvent(kicks, pr);
+							if (burst.at(-1) === "detached") return;
+							yield* Effect.sleep(ACTIVE_PERIOD);
+							yield* SubscriptionRef.set(quiet, true);
+						}),
+					),
+				),
+				Stream.runDrain,
+				Effect.catchTag("GitCommandError", (error) =>
+					Effect.logWarning("GitHub event listener failed", {
+						owner: pr.owner,
+						repo: pr.repo,
+						number: pr.number,
+						error,
 					}),
 				),
-				// One push or CI run arrives as a burst of events.
-				Stream.debounce("1 second"),
-				Stream.runForEach(() => kick(kicks, pr)),
-				Effect.catchTag("GitCommandError", (error) =>
-					Effect.logWarning("GitHub event listener failed", { pr, error }),
-				),
-				Effect.ensuring(SubscriptionRef.set(live, false)),
+				Effect.ensuring(SubscriptionRef.set(quiet, false)),
 			);
 			return yield* Ref.get(attached);
 		});
 
 	const listenForever = (
 		pr: PullRequestIdentity,
-		live: SubscriptionRef.SubscriptionRef<boolean>,
+		quiet: SubscriptionRef.SubscriptionRef<boolean>,
 		failures: number,
 	): Effect.Effect<never> =>
-		listenOnce(pr, live).pipe(
+		listenOnce(pr, quiet).pipe(
 			Effect.flatMap((attached) => {
 				const nextFailures = attached ? 0 : failures + 1;
 				return Effect.sleep(retryDelay(nextFailures)).pipe(
 					Effect.andThen(
-						Effect.suspend(() => listenForever(pr, live, nextFailures)),
+						Effect.suspend(() => listenForever(pr, quiet, nextFailures)),
 					),
 				);
 			}),
@@ -122,7 +167,7 @@ export const withPullRequestEvents = (
 	const changes = (pr: PullRequestIdentity): Stream.Stream<Cadence> =>
 		Stream.unwrap(
 			Effect.gen(function* () {
-				const live = yield* SubscriptionRef.make(false);
+				const quiet = yield* SubscriptionRef.make(false);
 				yield* attention.changes(pr).pipe(
 					Stream.map((current) => current.watched),
 					Stream.changes,
@@ -130,7 +175,7 @@ export const withPullRequestEvents = (
 						watched
 							? Stream.fromEffectDrain(
 									Effect.sleep(SETTLE_DELAY).pipe(
-										Effect.andThen(listenForever(pr, live, 0)),
+										Effect.andThen(listenForever(pr, quiet, 0)),
 									),
 								)
 							: Stream.empty,
@@ -140,8 +185,8 @@ export const withPullRequestEvents = (
 				);
 				return Stream.zipLatestWith(
 					attention.changes(pr),
-					SubscriptionRef.changes(live).pipe(Stream.changes),
-					(current, eventsLive): Cadence => ({ ...current, eventsLive }),
+					SubscriptionRef.changes(quiet).pipe(Stream.changes),
+					(current, eventsQuiet): Cadence => ({ ...current, eventsQuiet }),
 				);
 			}),
 		);

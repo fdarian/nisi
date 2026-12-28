@@ -5,6 +5,7 @@ import {
 	Hash,
 	Option,
 	PubSub,
+	Queue,
 	RcMap,
 	Ref,
 	Schedule,
@@ -18,7 +19,6 @@ import type {
 import type { Attention, Cadence, PullRequestIdentity } from "./attention.ts";
 
 type Key = PullRequestIdentity & { readonly repoRoot: string };
-type WatchState = { readonly delay: Duration.Input | null };
 
 class WatchKey implements Key, Equal.Equal {
 	readonly repoRoot: string;
@@ -73,7 +73,7 @@ export const mergeStatusInterval = (
 		? null
 		: value.mergeability.mergeable === "UNKNOWN"
 			? Duration.seconds(2)
-			: current.watched && current.eventsLive !== true
+			: current.watched && current.eventsQuiet !== true
 				? Duration.seconds(10)
 				: // A merge landing on GitHub doesn't reach an unwatched PR any other
 					// way; without this baseline it keeps offering a merge that already happened.
@@ -118,92 +118,115 @@ const isTransient = (error: {
 			error.reason,
 		));
 
+/**
+ * An `urgent` kick follows something the user did, so it replaces a read already
+ * running or backing off. Any other kick waits for that read and then runs one more.
+ */
+export type Kick = { readonly pr: string; readonly urgent: boolean };
+
 export const makeWatch = <A, E extends { readonly _tag: string }>(
 	attention: {
 		readonly changes: (pr: PullRequestIdentity) => Stream.Stream<Cadence>;
 	},
-	kicks: PubSub.PubSub<string>,
+	kicks: PubSub.PubSub<Kick>,
 	read: (key: Key) => Effect.Effect<A, E>,
 	interval: (value: A, attention: Cadence) => Duration.Input | null,
 ) =>
 	RcMap.make({
 		idleTimeToLive: "10 seconds",
 		lookup: (key: WatchKey) =>
-			Effect.gen(function* () {
-				const latest = yield* Ref.make<Cadence | undefined>(undefined);
-				const lastValue = yield* Ref.make<Option.Option<A>>(Option.none());
-				const attentionChanges = attention.changes(key).pipe(
-					Stream.mapEffect((value) =>
-						Ref.getAndSet(latest, value).pipe(
-							Effect.map((previous) => ({
-								attention: value,
-								immediate:
-									previous === undefined ||
-									(!previous.watched && value.watched) ||
-									(!previous.awaitingNewCi && value.awaitingNewCi) ||
-									// Re-reads what changed before the listener attached, and keeps this
-									// switch from cancelling a kicked read without replacing it.
-									(previous.eventsLive !== true && value.eventsLive === true),
-							})),
-						),
-					),
-				);
-				const refreshes = Stream.fromPubSub(kicks).pipe(
-					Stream.filter((pr) => pr === identity(key)),
-					Stream.mapEffect(() => Ref.get(latest)),
-					Stream.filter((value): value is Cadence => value !== undefined),
-					Stream.map((value) => ({ attention: value, immediate: true })),
-				);
-				const pollFor = (trigger: {
-					readonly attention: Cadence;
-					readonly immediate: boolean;
-				}) =>
-					Stream.unwrap(
-						Effect.gen(function* () {
-							const previous = yield* Ref.get(lastValue);
-							const initialDelay =
-								trigger.immediate || Option.isNone(previous)
-									? Duration.zero
-									: interval(previous.value, trigger.attention);
-							return Stream.unfold(
-								{ delay: initialDelay },
-								(state: WatchState) =>
-									Effect.gen(function* () {
-										if (state.delay === null) return yield* Effect.never;
-										yield* Effect.sleep(state.delay);
-										const value = yield* read(key).pipe(
-											Effect.retry({
-												schedule: retrySchedule,
-												while: isTransient,
-											}),
-										);
-										yield* Ref.set(lastValue, Option.some(value));
-										return [
-											value,
-											{ delay: interval(value, trigger.attention) },
-										] as const;
-									}),
+			Stream.share(
+				Stream.unwrap(
+					Effect.gen(function* () {
+						const latest = yield* Ref.make<Cadence | undefined>(undefined);
+						const requested = yield* Ref.make(false);
+						const wake = yield* Queue.sliding<void>(1);
+						const urgent = yield* Queue.sliding<void>(1);
+						const request = (isUrgent: boolean) =>
+							Effect.gen(function* () {
+								yield* Ref.set(requested, true);
+								if (isUrgent) yield* Queue.offer(urgent, undefined);
+								yield* Queue.offer(wake, undefined);
+							});
+						const followAttention = Stream.runForEach(
+							attention.changes(key),
+							(value) =>
+								Effect.gen(function* () {
+									const previous = yield* Ref.getAndSet(latest, value);
+									if (
+										previous === undefined ||
+										(!previous.watched && value.watched) ||
+										(!previous.awaitingNewCi && value.awaitingNewCi)
+									)
+										return yield* request(true);
+									yield* Queue.offer(wake, undefined);
+								}),
+						);
+						const followKicks = Stream.fromPubSub(kicks).pipe(
+							Stream.filter((value) => value.pr === identity(key)),
+							Stream.runForEach((value) => request(value.urgent)),
+						);
+						yield* Effect.forkScoped(followKicks);
+						yield* Effect.forkScoped(followAttention);
+
+						const waitUntilDue = (
+							previous: Option.Option<A>,
+						): Effect.Effect<void> =>
+							Effect.gen(function* () {
+								const current = yield* Ref.get(latest);
+								if (current === undefined) {
+									yield* Queue.take(wake);
+									return yield* waitUntilDue(previous);
+								}
+								if (Option.isNone(previous) || (yield* Ref.get(requested)))
+									return;
+								const delay = interval(previous.value, current);
+								const elapsed = yield* Effect.raceFirst(
+									delay === null
+										? Effect.never
+										: Effect.sleep(delay).pipe(Effect.as(true)),
+									Queue.take(wake).pipe(Effect.as(false)),
+								);
+								if (!elapsed) yield* waitUntilDue(previous);
+							});
+						const readLatest: Effect.Effect<A, E> = Effect.gen(function* () {
+							// Cleared before reading, so whatever arrives during the read asks for another.
+							yield* Queue.clear(urgent);
+							yield* Ref.set(requested, false);
+							const value = yield* Effect.raceFirst(
+								read(key).pipe(
+									Effect.retry({ schedule: retrySchedule, while: isTransient }),
+									Effect.map(Option.some),
+								),
+								Queue.take(urgent).pipe(Effect.as(Option.none<A>())),
 							);
-						}),
-					);
-				const source = Stream.merge(attentionChanges, refreshes).pipe(
-					Stream.switchMap(pollFor),
+							return Option.isSome(value) ? value.value : yield* readLatest;
+						});
+						return Stream.unfold(Option.none<A>(), (previous) =>
+							waitUntilDue(previous).pipe(
+								Effect.andThen(readLatest),
+								Effect.map((value) => [value, Option.some(value)] as const),
+							),
+						);
+					}),
+				).pipe(
 					Stream.changesWith((current, previous) =>
 						Equal.equals(current, previous),
 					),
-				);
-				return yield* Stream.share(source, {
-					capacity: 16,
-					strategy: "sliding",
-					replay: 1,
-				});
-			}),
+				),
+				{ capacity: 16, strategy: "sliding", replay: 1 },
+			),
 	});
 
-export const kick = (
-	kicks: PubSub.PubSub<string>,
+/** Refreshes a PR's watches after something the user did to it. */
+export const kick = (kicks: PubSub.PubSub<Kick>, input: PullRequestIdentity) =>
+	PubSub.publish(kicks, { pr: identity(input), urgent: true });
+
+/** Refreshes a PR's watches after GitHub reported a change, without disturbing a read in progress. */
+export const kickFromEvent = (
+	kicks: PubSub.PubSub<Kick>,
 	input: PullRequestIdentity,
-) => PubSub.publish(kicks, identity(input));
+) => PubSub.publish(kicks, { pr: identity(input), urgent: false });
 
 export const watchFromMap = <A, E>(
 	map: RcMap.RcMap<WatchKey, Stream.Stream<A, E>>,
