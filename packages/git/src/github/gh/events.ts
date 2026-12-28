@@ -65,7 +65,7 @@ type Signal = "attached" | "event" | "detached";
 const toSignal = (line: string): Signal | undefined => {
 	if (line.startsWith("{")) return "event";
 	if (line.startsWith("Listening for events")) return "attached";
-	if (/reconnecting|retrying/i.test(line)) return "detached";
+	if (/reconnecting|retrying|creating it again/i.test(line)) return "detached";
 	return undefined;
 };
 
@@ -92,6 +92,9 @@ export const withPullRequestEvents = (
 	) =>
 		Effect.gen(function* () {
 			const attached = yield* Ref.make(false);
+			// Not inferred from the last signal: stdout and stderr merge unordered, so an
+			// event can surface after the notice that the stream dropped.
+			const connected = yield* Ref.make(false);
 			const lastLine = yield* Ref.make("");
 			const signals = listen(pr).pipe(
 				Stream.tap((output) =>
@@ -114,7 +117,11 @@ export const withPullRequestEvents = (
 				),
 				Stream.filter((signal) => signal !== undefined),
 				Stream.tap((signal) =>
-					signal === "attached" ? Ref.set(attached, true) : Effect.void,
+					Effect.gen(function* () {
+						if (signal === "event") return;
+						yield* Ref.set(connected, signal === "attached");
+						if (signal === "attached") yield* Ref.set(attached, true);
+					}),
 				),
 			);
 			yield* signals.pipe(
@@ -128,7 +135,7 @@ export const withPullRequestEvents = (
 							// Events missed before an attach are never replayed, so attaching calls for a read too.
 							if (burst.some((signal) => signal !== "detached"))
 								yield* kickFromEvent(kicks, pr);
-							if (burst.at(-1) === "detached") return;
+							if (!(yield* Ref.get(connected))) return;
 							yield* Effect.sleep(ACTIVE_PERIOD);
 							yield* SubscriptionRef.set(quiet, true);
 						}),

@@ -192,6 +192,35 @@ test("an event does not cut a rate-limit backoff short", () =>
 		}),
 	));
 
+for (const notice of [
+	"Event stream failed, reconnecting: EOF",
+	"Subscription expired, creating it again.",
+])
+	test(`an event surfacing after "${notice}" does not relax polling`, () =>
+		run(
+			Effect.gen(function* () {
+				const h = yield* harness;
+				const seen: Cadence[] = [];
+				yield* Stream.runForEach(h.source.changes(pr), (value) =>
+					Effect.sync(() => seen.push(value)),
+				).pipe(Effect.forkScoped);
+				yield* advance("5 seconds");
+				yield* PubSub.publish(h.output, attachedLine);
+				yield* advance("1 second");
+				yield* advance("30 seconds");
+				expect(seen.at(-1)?.eventsQuiet).toBe(true);
+				yield* PubSub.publish(h.output, line(notice));
+				yield* PubSub.publish(h.output, line('{"id":"1"}'));
+				yield* advance("1 second");
+				yield* advance("1 minute");
+				expect(seen.at(-1)?.eventsQuiet).toBe(false);
+				yield* PubSub.publish(h.output, attachedLine);
+				yield* advance("1 second");
+				yield* advance("30 seconds");
+				expect(seen.at(-1)?.eventsQuiet).toBe(true);
+			}),
+		));
+
 test("listens only while the pull request stays watched", () =>
 	run(
 		Effect.gen(function* () {
