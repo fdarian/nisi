@@ -343,6 +343,10 @@ export const gitBytes = (
 export const gitStream = (cwd: string, args: ReadonlyArray<string>) =>
 	runStream(cwd, GIT_BIN, args, { GIT_TERMINAL_PROMPT: "0" });
 
+/** Streaming counterpart of {@link ghResult}; see {@link runStream}. */
+export const ghStream = (cwd: string, args: ReadonlyArray<string>) =>
+	runStream(cwd, GH_BIN, args, { GH_PROMPT_DISABLED: "1" });
+
 export const spawnCatFile = (cwd: string) =>
 	Effect.gen(function* () {
 		const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;

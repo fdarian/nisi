@@ -15,11 +15,7 @@ import type {
 	PullRequestMergeStatus,
 	PullRequestOverview,
 } from "../models.ts";
-import type {
-	Attention,
-	PullRequestAttention,
-	PullRequestIdentity,
-} from "./attention.ts";
+import type { Attention, Cadence, PullRequestIdentity } from "./attention.ts";
 
 type Key = PullRequestIdentity & { readonly repoRoot: string };
 type WatchState = { readonly delay: Duration.Input | null };
@@ -71,13 +67,13 @@ export const mergeStatusInterval = (
 			"state" | "mergeable"
 		>;
 	} & Partial<Pick<PullRequestMergeStatus, "allowedMethods">>,
-	current: Attention,
+	current: Cadence,
 ) =>
 	value.mergeability.state !== "OPEN"
 		? null
 		: value.mergeability.mergeable === "UNKNOWN"
 			? Duration.seconds(2)
-			: current.watched
+			: current.watched && current.eventsLive !== true
 				? Duration.seconds(10)
 				: // A merge landing on GitHub doesn't reach an unwatched PR any other
 					// way; without this baseline it keeps offering a merge that already happened.
@@ -123,16 +119,18 @@ const isTransient = (error: {
 		));
 
 export const makeWatch = <A, E extends { readonly _tag: string }>(
-	attention: PullRequestAttention["Service"],
+	attention: {
+		readonly changes: (pr: PullRequestIdentity) => Stream.Stream<Cadence>;
+	},
 	kicks: PubSub.PubSub<string>,
 	read: (key: Key) => Effect.Effect<A, E>,
-	interval: (value: A, attention: Attention) => Duration.Input | null,
+	interval: (value: A, attention: Cadence) => Duration.Input | null,
 ) =>
 	RcMap.make({
 		idleTimeToLive: "10 seconds",
 		lookup: (key: WatchKey) =>
 			Effect.gen(function* () {
-				const latest = yield* Ref.make<Attention | undefined>(undefined);
+				const latest = yield* Ref.make<Cadence | undefined>(undefined);
 				const lastValue = yield* Ref.make<Option.Option<A>>(Option.none());
 				const attentionChanges = attention.changes(key).pipe(
 					Stream.mapEffect((value) =>
@@ -142,7 +140,10 @@ export const makeWatch = <A, E extends { readonly _tag: string }>(
 								immediate:
 									previous === undefined ||
 									(!previous.watched && value.watched) ||
-									(!previous.awaitingNewCi && value.awaitingNewCi),
+									(!previous.awaitingNewCi && value.awaitingNewCi) ||
+									// Re-reads what changed before the listener attached, and keeps this
+									// switch from cancelling a kicked read without replacing it.
+									(previous.eventsLive !== true && value.eventsLive === true),
 							})),
 						),
 					),
@@ -150,11 +151,11 @@ export const makeWatch = <A, E extends { readonly _tag: string }>(
 				const refreshes = Stream.fromPubSub(kicks).pipe(
 					Stream.filter((pr) => pr === identity(key)),
 					Stream.mapEffect(() => Ref.get(latest)),
-					Stream.filter((value): value is Attention => value !== undefined),
+					Stream.filter((value): value is Cadence => value !== undefined),
 					Stream.map((value) => ({ attention: value, immediate: true })),
 				);
 				const pollFor = (trigger: {
-					readonly attention: Attention;
+					readonly attention: Cadence;
 					readonly immediate: boolean;
 				}) =>
 					Stream.unwrap(
