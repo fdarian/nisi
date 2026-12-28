@@ -10,6 +10,10 @@ sidecar. The CLI adapter owns GitHub command construction, decoding, and failure
 and replaying, reference-counted per-PR sources. `github/gh/attention.ts` declares the
 `PullRequestAttention` input the adapter needs; the sidecar supplies it. The `GitHub` service
 exposes both one-shot reads and watch streams, so consumers never need to schedule GitHub reads.
+- `github/gh/events.ts` — runs `gh event listen` for a watched PR and turns each event into a kick,
+  which relaxes the merge-status poll. Polling stays as the fallback: the command is a preview, is
+  github.com-only, never replays missed events, and has no event for a check starting, a commit
+  status, an inline review comment, or a stack change.
 - `exec.ts` — the only place that spawns processes. `git`/`gh` helpers plus a strict (fails on
   non-zero exit) and lenient (reports exit code, for "ran and said no" cases like no PR) variant.
 - `repo.ts` — repo root / current branch / merge-base / HEAD sha / local default branch, pure

@@ -1,4 +1,4 @@
-import { Effect, Layer, PubSub } from "effect";
+import { Effect, Layer, PubSub, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { GitHub } from "../github.ts";
 import {
@@ -12,6 +12,7 @@ import {
 	fetchPullRequestChecks,
 	fetchPullRequestChecksSnapshot,
 } from "./checks.ts";
+import { listenToPullRequest, withPullRequestEvents } from "./events.ts";
 import {
 	fetchPullRequestMergeability,
 	fetchRepoMergeMethods,
@@ -36,6 +37,7 @@ import { createPullRequestStack, fetchPullRequestStack } from "./stack.ts";
 import { fetchPullRequestStackSuggestion } from "./stack-suggestion.ts";
 import {
 	checksInterval,
+	type Kick,
 	kick,
 	makeWatch,
 	mergeStatusInterval,
@@ -50,7 +52,7 @@ export const GhGitHub = {
 		Effect.gen(function* () {
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			const attention = yield* PullRequestAttention;
-			const kicks = yield* PubSub.unbounded<string>();
+			const kicks = yield* PubSub.unbounded<Kick>();
 			const provide = <A, E>(
 				effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
 			) =>
@@ -65,8 +67,17 @@ export const GhGitHub = {
 				(input) => provide(fetchPullRequestChecks(input)),
 				checksInterval,
 			);
+			// Only this watch runs the listener: every open PR has one, and the
+			// kicks it publishes reach the PR's other watches too.
 			const mergeStatus = yield* makeWatch(
-				attention,
+				withPullRequestEvents(attention, kicks, (pr) =>
+					listenToPullRequest(pr).pipe(
+						Stream.provideService(
+							ChildProcessSpawner.ChildProcessSpawner,
+							spawner,
+						),
+					),
+				),
 				kicks,
 				(input) =>
 					Effect.all(

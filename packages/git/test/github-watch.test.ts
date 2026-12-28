@@ -18,6 +18,7 @@ import {
 } from "../src/errors.ts";
 import {
 	checksInterval,
+	type Kick,
 	kick,
 	makeWatch,
 	mergeStatusInterval,
@@ -133,7 +134,7 @@ describe("gh watch polling", () => {
 						watched: true,
 						awaitingNewCi: false,
 					});
-					const kicks = yield* PubSub.unbounded<string>();
+					const kicks = yield* PubSub.unbounded<Kick>();
 					const reads = yield* Ref.make(0);
 					const values: Array<{
 						readonly status: string;
@@ -208,7 +209,7 @@ describe("gh watch polling", () => {
 		await run(
 			Effect.scoped(
 				Effect.gen(function* () {
-					const kicks = yield* PubSub.unbounded<string>();
+					const kicks = yield* PubSub.unbounded<Kick>();
 					const attempts = yield* Ref.make(0);
 					const map = yield* makeWatch(
 						{
@@ -248,7 +249,7 @@ describe("gh watch polling", () => {
 		await run(
 			Effect.scoped(
 				Effect.gen(function* () {
-					const kicks = yield* PubSub.unbounded<string>();
+					const kicks = yield* PubSub.unbounded<Kick>();
 					const attempts = yield* Ref.make(0);
 					const map = yield* makeWatch(
 						{

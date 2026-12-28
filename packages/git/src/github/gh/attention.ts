@@ -11,6 +11,12 @@ export type Attention = {
 	readonly awaitingNewCi: boolean;
 };
 
+/**
+ * `eventsQuiet`: GitHub events are being received and none arrived recently, so
+ * a watch may poll less.
+ */
+export type Cadence = Attention & { readonly eventsQuiet?: boolean };
+
 export class PullRequestAttention extends Context.Service<
 	PullRequestAttention,
 	{ readonly changes: (pr: PullRequestIdentity) => Stream.Stream<Attention> }
